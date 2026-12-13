@@ -4,6 +4,7 @@ import os
 from datetime import date
 import login
 import personalise
+import import_statement
 # from streamlit_option_menu import option_menu
 
 st.set_page_config(page_title = "Expense Tracker", page_icon = "💰")
@@ -19,7 +20,7 @@ if login.st.session_state.logged_in:
         # selected = st.radio(label = "Main Menu", options = ["Add/Delete Expense", 'Expense History', 'Summary'])
         st.sidebar.markdown("<h2 style='text-align:center;'>💰 Expense Tracker</h2>", unsafe_allow_html=True)
         st.sidebar.markdown("---")
-        selected = st.radio(label = "Navigation 📌", options = ["Add/Delete Expense ➕", "Expense History 📜", "Summary 📊", "Personalise 🎯"])
+        selected = st.radio(label = "Navigation 📌", options = ["Add/Delete Expense ➕", "Import Statement 🏦", "Expense History 📜", "Summary 📊", "Personalise 🎯"])
 
 file_path = f"expenses/{login.st.session_state.username}.csv"
 
@@ -88,6 +89,10 @@ if selected == "Add/Delete Expense ➕":
     
     logout_button()
 
+elif selected == "Import Statement 🏦":
+    import_statement.show(login.st.session_state.username, load_expenses, file_path)
+    logout_button()
+
 elif selected == "Expense History 📜":
     st.subheader("Expense History 📜")
     df = load_expenses()
@@ -126,5 +131,3 @@ elif selected == "Personalise 🎯":
     personalise.customise()
 
 #new vendor + nickname.
-#upload and organise excel sheet.
-#use ai for organisation (eventually).
