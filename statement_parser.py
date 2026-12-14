@@ -1,80 +1,52 @@
-"""Parse bank statements (HDFC format first, other banks best-effort) into a
-standard transactions table.
-
-Supported inputs
-----------------
-* Excel   (.xls / .xlsx)  - HDFC net-banking "XLS" download
-* Text    (.csv / .txt)   - HDFC "Delimited" download, or any CSV with a header row
-* PDF     (.pdf)          - HDFC e-statement. Uses the PDF's text layer when it has
-                            one; HDFC PDFs often draw text as vector outlines
-                            (no selectable text), so those are OCR'd with Tesseract.
-
-Every parser returns a DataFrame with the columns in ``STANDARD_COLUMNS``:
-Date (datetime.date), Narration, Ref, Withdrawal, Deposit, Balance (floats).
-"""
-
-from __future__ import annotations
-
+import pandas as pd
 import io
 import re
 from collections import Counter
 from datetime import datetime
 
-import pandas as pd
+#reads an hdfc statement (xls, xlsx, csv/txt delimited, or pdf) and gives back one table with these columns.
+COLUMNS = ["Date", "Narration", "Ref", "Withdrawal", "Deposit", "Balance"]
 
-STANDARD_COLUMNS = ["Date", "Narration", "Ref", "Withdrawal", "Deposit", "Balance"]
-
-
-class StatementParseError(Exception):
-    """Raised when a file can't be turned into transactions."""
-
-
-# ---------------------------------------------------------------------------
-# Small helpers
-# ---------------------------------------------------------------------------
+class StatementError(Exception): #so the import page can show the reason in a toast instead of crashing.
+    pass
 
 DATE_FORMATS = ["%d/%m/%y", "%d/%m/%Y", "%d-%m-%y", "%d-%m-%Y", "%d %b %Y", "%d-%b-%Y",
                 "%d-%b-%y", "%d %b %y", "%Y-%m-%d", "%Y-%m-%d %H:%M:%S", "%d.%m.%Y", "%d.%m.%y"]
 
-DATE_TOKEN = re.compile(r"^\d{1,2}[/\-.]\d{1,2}[/\-.]\d{2,4}$")
-AMOUNT_TOKEN = re.compile(r"^-?[\d,]+\.\d{1,2}(\s*(Cr|Dr))?$", re.I)
-
+DATE_TOKEN = re.compile(r"^\d{1,2}[/\-.]\d{1,2}[/\-.]\d{2,4}$") #01/11/26 and the like.
+AMOUNT_TOKEN = re.compile(r"^-?[\d,]+\.\d{1,2}(\s*(Cr|Dr))?$", re.I) #1,621,696.19 and the like.
 
 def parse_date(value):
-    """Return a datetime.date, or None if ``value`` isn't a date."""
     if value is None or (isinstance(value, float) and pd.isna(value)):
         return None
-    if isinstance(value, (pd.Timestamp, datetime)):
+    if isinstance(value, (pd.Timestamp, datetime)): #excel sometimes gives a real date already.
         return value.date()
     text = str(value).strip()
     if not text:
         return None
-    for fmt in DATE_FORMATS:
+    for date_format in DATE_FORMATS:
         try:
-            return datetime.strptime(text, fmt).date()
+            return datetime.strptime(text, date_format).date()
         except ValueError:
             continue
-    return None
+    return None #not a date, e.g. the ***** lines or the summary at the bottom.
 
-
-def parse_amount(value) -> float:
-    """'1,23,456.78' -> 123456.78 ; blanks -> 0.0 ; returns NaN if not a number."""
+def parse_amount(value):
     if value is None or (isinstance(value, float) and pd.isna(value)):
-        return 0.0
+        return 0.0 #blank means nothing was taken out / put in.
     if isinstance(value, (int, float)):
         return float(value)
     text = str(value).strip().replace(",", "").replace("₹", "").replace("INR", "")
-    text = re.sub(r"\s*(Cr|Dr)\.?$", "", text, flags=re.I).strip()
+    text = re.sub(r"\s*(Cr|Dr)\.?$", "", text, flags = re.I).strip()
     if text in ("", "-", "nan", "None"):
         return 0.0
     try:
         return float(text)
     except ValueError:
-        return float("nan")
+        return float("nan") #nan, so a broken number shows up instead of turning into 0.
 
-
-# Header keywords -> standard field. Order matters: more specific first.
-HEADER_ALIASES = [
+#header text -> which column it is. the more specific ones go first, otherwise "value date" would be taken as "date".
+HEADER_NAMES = [
     ("value_date", ["value dt", "value date", "value dat"]),
     ("ref", ["chq./ref.no.", "chq/ref", "chq./ref", "ref no", "reference", "cheque", "chq"]),
     ("withdrawal", ["withdrawal", "debit", "dr amount", "paid out"]),
@@ -84,93 +56,88 @@ HEADER_ALIASES = [
     ("date", ["txn date", "transaction date", "tran date", "date"]),
 ]
 
-
-def classify_header(cell) -> str | None:
+def header_type(cell):
     text = re.sub(r"\s+", " ", str(cell).strip().lower())
     if not text or text == "nan":
         return None
-    for field, aliases in HEADER_ALIASES:
-        if any(text == a or text.startswith(a) for a in aliases):
-            return field
+    for field, names in HEADER_NAMES:
+        for name in names:
+            if text == name or text.startswith(name):
+                return field
     return None
 
-
-def _finalise(rows: list[dict]) -> pd.DataFrame:
-    df = pd.DataFrame(rows, columns=STANDARD_COLUMNS)
+def make_table(rows):
+    df = pd.DataFrame(rows, columns = COLUMNS)
     if df.empty:
-        raise StatementParseError("No transactions were found in this file.")
-    df["Narration"] = df["Narration"].fillna("").astype(str).str.replace(r"\s+", " ", regex=True).str.strip()
+        raise StatementError("No transactions were found in this file.")
+    df["Narration"] = df["Narration"].fillna("").astype(str).str.replace(r"\s+", " ", regex = True).str.strip()
     df["Ref"] = df["Ref"].fillna("").astype(str).str.strip()
-    for col in ("Withdrawal", "Deposit", "Balance"):
-        df[col] = pd.to_numeric(df[col], errors="coerce")
+    for column in ["Withdrawal", "Deposit", "Balance"]:
+        df[column] = pd.to_numeric(df[column], errors = "coerce")
     df[["Withdrawal", "Deposit"]] = df[["Withdrawal", "Deposit"]].fillna(0.0)
-    return df.reset_index(drop=True)
+    return df.reset_index(drop = True)
 
+#excel and csv/txt.
 
-# ---------------------------------------------------------------------------
-# Tabular files (xls / xlsx / csv / txt)
-# ---------------------------------------------------------------------------
-
-def _read_raw_table(data: bytes, filename: str) -> pd.DataFrame:
+def read_raw_table(data, filename):
     name = filename.lower()
     if name.endswith((".xls", ".xlsx")):
         try:
-            return pd.read_excel(io.BytesIO(data), header=None, dtype=object)
-        except Exception as exc:  # HDFC sometimes serves HTML/text with an .xls name
+            return pd.read_excel(io.BytesIO(data), header = None, dtype = object) #header = None, the real header is a few rows down.
+        except Exception as e:
             try:
-                return pd.read_html(io.BytesIO(data), header=None)[0].astype(object)
+                return pd.read_html(io.BytesIO(data), header = None)[0].astype(object) #hdfc sometimes sends a web page with an .xls name.
             except Exception:
-                raise StatementParseError(f"Couldn't read the Excel file: {exc}") from exc
-    text = data.decode("utf-8-sig", errors="replace")
-    sep = "\t" if text.count("\t") > text.count(",") else ","
-    return pd.read_csv(io.StringIO(text), header=None, dtype=str, sep=sep,
-                       skipinitialspace=True, engine="python", on_bad_lines="skip")
+                raise StatementError(f"Couldn't read the Excel file: {e}") from e
+    text = data.decode("utf-8-sig", errors = "replace")
+    separator = "\t" if text.count("\t") > text.count(",") else ","
+    return pd.read_csv(io.StringIO(text), header = None, dtype = str, sep = separator,
+                       skipinitialspace = True, engine = "python", on_bad_lines = "skip")
 
+def parse_tabular(data, filename):
+    raw = read_raw_table(data, filename)
 
-def parse_tabular(data: bytes, filename: str) -> pd.DataFrame:
-    raw = _read_raw_table(data, filename)
-
-    header_idx, mapping = None, {}
-    for idx, row in raw.iterrows():
+    header_row = None
+    columns = {}
+    for index, row in raw.iterrows(): #look for the row that has date, narration and withdrawal/deposit in it.
         found = {}
-        for col, cell in row.items():
-            field = classify_header(cell)
+        for column, cell in row.items():
+            field = header_type(cell)
             if field and field not in found:
-                found[field] = col
-        if "date" in found and "narration" in found and (
-                {"withdrawal", "deposit"} & found.keys()):
-            header_idx, mapping = idx, found
+                found[field] = column
+        if "date" in found and "narration" in found and ("withdrawal" in found or "deposit" in found):
+            header_row = index
+            columns = found
             break
-    if header_idx is None:
-        raise StatementParseError(
-            "Couldn't find the header row (looking for Date, Narration and "
-            "Withdrawal/Deposit columns).")
+    if header_row is None:
+        raise StatementError("Couldn't find the header row (looking for Date, Narration and Withdrawal/Deposit columns).")
+
+    def get(row, field):
+        if field in columns:
+            return row[columns[field]]
+        return None
 
     rows = []
-    for _, row in raw.loc[header_idx + 1:].iterrows():
-        txn_date = parse_date(row[mapping["date"]])
+    for index, row in raw.loc[header_row + 1:].iterrows():
+        txn_date = parse_date(row[columns["date"]])
         if txn_date is None:
-            continue  # separator lines (*****), blank rows, summary footer
-        get = lambda f: row[mapping[f]] if f in mapping else None  # noqa: E731
+            continue #the ***** lines, blank rows and the summary at the bottom.
+        ref = get(row, "ref")
         rows.append({
             "Date": txn_date,
-            "Narration": get("narration"),
-            "Ref": "" if pd.isna(get("ref")) else get("ref"),
-            "Withdrawal": parse_amount(get("withdrawal")),
-            "Deposit": parse_amount(get("deposit")),
-            "Balance": parse_amount(get("balance")) if "balance" in mapping else float("nan"),
+            "Narration": get(row, "narration"),
+            "Ref": "" if pd.isna(ref) else ref,
+            "Withdrawal": parse_amount(get(row, "withdrawal")),
+            "Deposit": parse_amount(get(row, "deposit")),
+            "Balance": parse_amount(get(row, "balance")) if "balance" in columns else float("nan"),
         })
-    return _finalise(rows)
+    return make_table(rows)
 
-
-# ---------------------------------------------------------------------------
-# PDF statements
-# ---------------------------------------------------------------------------
+#pdf.
 
 OCR_DPI = 300
-FOOTER_MARKERS = ("HDFC BANK LIMITED", "STATEMENT SUMMARY", "*Closing balance",
-                  "Contents of this statement", "Registered Office")
-# Header label words -> field (matched against single lower-cased words)
+FOOTER = ["HDFC BANK LIMITED", "STATEMENT SUMMARY", "*Closing balance", "Contents of this statement", "Registered Office"]
+#one header word -> which column it is.
 PDF_HEADER_WORDS = {
     "date": "date", "narration": "narration", "description": "narration",
     "particulars": "narration", "chq./ref.no.": "ref", "chq./ref.no": "ref",
@@ -179,245 +146,216 @@ PDF_HEADER_WORDS = {
     "balance": "balance",
 }
 FIELD_ORDER = ["date", "narration", "ref", "value_date", "withdrawal", "deposit", "balance"]
+NUMBER_FIELDS = ["withdrawal", "deposit", "balance"]
 
-
-def _ocr_words(page_pdfium, page_width: float):
-    """OCR one page. Returns words in PDF points like pdfplumber.extract_words()."""
+def ocr_words(page):
+    #the hdfc pdf draws its letters as shapes, so there is no text to copy. tesseract reads the picture instead.
     try:
         import pytesseract
-    except ImportError as exc:
-        raise StatementParseError(
-            "This PDF has no selectable text, so it needs OCR. Install Tesseract "
-            "(apt: tesseract-ocr) and the 'pytesseract' Python package, or upload "
-            "the Excel/CSV version of the statement instead.") from exc
-    scale = OCR_DPI / 72
-    # Grey-scale + threshold drops the tinted table background, which otherwise
-    # hides the (bold) header row from Tesseract.
-    image = page_pdfium.render(scale=scale).to_pil().convert("L")
-    image = image.point(lambda v: 255 if v > 170 else 0)
+    except ImportError as e:
+        raise StatementError("This PDF has no selectable text, so it needs OCR. Install Tesseract (apt: tesseract-ocr) "
+                             "and the 'pytesseract' Python package, or upload the Excel/CSV version of the statement instead.") from e
+    scale = OCR_DPI / 72 #pdf sizes are in points, 72 to an inch.
+    image = page.render(scale = scale).to_pil().convert("L")
+    image = image.point(lambda v: 255 if v > 170 else 0) #black and white, otherwise the blue table background hides the header.
     try:
-        data = pytesseract.image_to_data(image, config="--psm 4",
-                                         output_type=pytesseract.Output.DICT)
-    except pytesseract.TesseractNotFoundError as exc:
-        raise StatementParseError(
-            "This PDF has no selectable text, so it needs OCR, but the Tesseract "
-            "program isn't installed. Install 'tesseract-ocr', or upload the "
-            "Excel/CSV version of the statement instead.") from exc
+        data = pytesseract.image_to_data(image, config = "--psm 4", output_type = pytesseract.Output.DICT) #psm 4 - one column of text lines. it found the header, 6 did not.
+    except pytesseract.TesseractNotFoundError as e:
+        raise StatementError("This PDF has no selectable text, so it needs OCR, but the Tesseract program isn't installed. "
+                             "Install 'tesseract-ocr', or upload the Excel/CSV version of the statement instead.") from e
     words = []
-    for i, text in enumerate(data["text"]):
-        text = (text or "").strip()
-        if not text.strip("|[]!") or float(data["conf"][i]) < 0:  # skip table rules read as "|"
+    for i in range(len(data["text"])):
+        text = (data["text"][i] or "").strip()
+        if not text.strip("|[]!") or float(data["conf"][i]) < 0: #the table lines get read as "|", skip them.
             continue
-        x0, top = data["left"][i] / scale, data["top"][i] / scale
+        x0 = data["left"][i] / scale
+        top = data["top"][i] / scale
         words.append({"text": text, "x0": x0, "x1": x0 + data["width"][i] / scale,
-                      "top": top, "bottom": top + data["height"][i] / scale})
+                      "top": top, "bottom": top + data["height"][i] / scale}) #same keys pdfplumber uses, so the rest works for both.
     return words
 
+def middle(word):
+    return (word["top"] + word["bottom"]) / 2
 
-def _group_lines(words, tolerance=4.0):
-    """Cluster words into visual lines by their vertical centre."""
-    lines, centres = [], []
-    for w in sorted(words, key=lambda w: (w["top"] + w["bottom"]) / 2):
-        centre = (w["top"] + w["bottom"]) / 2
-        if lines and abs(centres[-1] - centre) <= tolerance:
-            lines[-1].append(w)
-            centres[-1] = sum((x["top"] + x["bottom"]) / 2 for x in lines[-1]) / len(lines[-1])
+def group_lines(words, tolerance = 4.0):
+    #words whose middles are within 4 points of each other are on the same line.
+    lines = []
+    line_middles = []
+    for word in sorted(words, key = middle):
+        if lines and abs(line_middles[-1] - middle(word)) <= tolerance:
+            lines[-1].append(word)
+            line_middles[-1] = sum(middle(w) for w in lines[-1]) / len(lines[-1])
         else:
-            lines.append([w])
-            centres.append(centre)
-    return [sorted(line, key=lambda w: w["x0"]) for line in lines]
+            lines.append([word])
+            line_middles.append(middle(word))
+    return [sorted(line, key = lambda w: w["x0"]) for line in lines] #left to right.
 
-
-def _find_header(lines):
-    """Return (line_index, {field: (x0, x1)}) for the table header, or None."""
-    for i, line in enumerate(lines):
+def find_header(lines):
+    for i in range(len(lines)):
         labels = {}
-        for w in line:
-            word = w["text"].lower().strip(":")
-            # substring match: OCR sometimes glues neighbouring labels ("Amt.Deposit")
+        for word in lines[i]:
+            text = word["text"].lower().strip(":")
             for key, field in PDF_HEADER_WORDS.items():
-                if key in word and field not in labels:
-                    labels[field] = (w["x0"], w["x1"])
-        if {"narration", "date"} <= labels.keys() and (
-                {"withdrawal", "deposit"} & labels.keys()):
-            return i, labels
+                if key in text and field not in labels: #"in", not "==", because ocr sometimes glues two labels together, e.g. "Amt.Deposit".
+                    labels[field] = (word["x0"], word["x1"])
+        if "narration" in labels and "date" in labels and ("withdrawal" in labels or "deposit" in labels):
+            return (i, labels)
     return None
 
-
-NUMERIC_FIELDS = {"withdrawal", "deposit", "balance"}
-
-
-def _column_bounds(labels, separators, lines=()):
-    """Turn header label positions (+ optional vertical rule x-positions) into
-    [(field, left, right)] column ranges. Words are later assigned to the
-    column containing their horizontal centre."""
+def column_bounds(labels, separators, lines = []):
+    #works out where each column starts and ends. a word goes in whichever column its middle falls in.
     fields = [f for f in FIELD_ORDER if f in labels]
     bounds = []
-    for a, b in zip(fields, fields[1:]):
-        (a0, a1), (b0, b1) = labels[a], labels[b]
+    for i in range(len(fields) - 1):
+        a = fields[i]
+        b = fields[i + 1]
+        (a0, a1) = labels[a]
+        (b0, b1) = labels[b]
         between = [x for x in separators if (a0 + a1) / 2 < x < (b0 + b1) / 2]
         if between:
-            # pick the rule closest to where the next header label starts
-            bounds.append(min(between, key=lambda x: abs(x - b0)))
+            bounds.append(min(between, key = lambda x: abs(x - b0))) #the table has a line between the columns, use that.
         elif a == "date":
-            # dates are left-most and fixed width: end of the widest date value
-            ends = [ln[0]["x1"] for ln in lines if ln and DATE_TOKEN.match(ln[0]["text"])
-                    and ln[0]["x0"] < a1 + 20]
-            bounds.append(max(ends) + 1 if ends else (a1 + b0) / 2)
-        elif a in NUMERIC_FIELDS and b in NUMERIC_FIELDS:
-            # amounts are right-aligned under their headings
-            bounds.append((a1 + b1) / 2)
-        elif b in NUMERIC_FIELDS:
+            ends = [line[0]["x1"] for line in lines if line and DATE_TOKEN.match(line[0]["text"]) and line[0]["x0"] < a1 + 20]
+            bounds.append(max(ends) + 1 if ends else (a1 + b0) / 2) #the date column ends where the longest date ends.
+        elif a in NUMBER_FIELDS and b in NUMBER_FIELDS:
+            bounds.append((a1 + b1) / 2) #amounts line up on the right, so go by the right edges.
+        elif b in NUMBER_FIELDS:
             bounds.append((a1 + b0) / 2)
         else:
-            # text columns: values start at (or just right of) the heading
-            bounds.append(b0 - 2)
+            bounds.append(b0 - 2) #text columns start just before their heading.
     edges = [float("-inf")] + bounds + [float("inf")]
-    return [(f, edges[i], edges[i + 1]) for i, f in enumerate(fields)]
+    return [(fields[i], edges[i], edges[i + 1]) for i in range(len(fields))]
 
-
-def _vertical_separators(page_plumber, min_count=1):
-    """x-positions of thin vertical rules (table column borders). HDFC draws
-    one short rule per row per column, so ``min_count`` > 1 keeps only the
-    table's rules and drops one-off boxes like the address frame."""
-    if page_plumber is None:
+def vertical_lines(page, min_count = 1):
+    #x positions of the thin lines between the columns. hdfc draws a short one on every row,
+    #so min_count = 3 keeps the table's lines and drops one-offs like the box around the address.
+    if page is None:
         return []
-    xs = Counter()
-    for r in page_plumber.rects + page_plumber.lines:
+    counts = Counter()
+    for r in page.rects + page.lines:
         if r["height"] > 8 and (r["x1"] - r["x0"]) < 2.5:
-            xs[round((r["x0"] + r["x1"]) / 2)] += 1
-    return sorted(x for x, n in xs.items() if n >= min_count)
+            counts[round((r["x0"] + r["x1"]) / 2)] += 1
+    return sorted(x for x in counts if counts[x] >= min_count)
 
-
-def _table_bottom(page_plumber):
-    if page_plumber is None:
+def table_bottom(page):
+    if page is None:
         return None
-    wide = [r["top"] for r in page_plumber.rects + page_plumber.lines
-            if (r["x1"] - r["x0"]) > page_plumber.width * 0.5 and r["height"] < 2.5]
-    return max(wide) if wide else None
+    wide = [r["top"] for r in page.rects + page.lines if (r["x1"] - r["x0"]) > page.width * 0.5 and r["height"] < 2.5]
+    if wide:
+        return max(wide)
+    return None
 
-
-def _assign(line, columns):
-    cells = {f: [] for f, _, _ in columns}
-    for w in line:
-        centre = (w["x0"] + w["x1"]) / 2
-        for field, left, right in columns:
-            if left <= centre < right:
-                cells[field].append(w["text"])
+def split_line(line, columns):
+    cells = {}
+    for (field, left, right) in columns:
+        cells[field] = []
+    for word in line:
+        word_middle = (word["x0"] + word["x1"]) / 2
+        for (field, left, right) in columns:
+            if left <= word_middle < right:
+                cells[field].append(word["text"])
                 break
-    return {f: " ".join(v) for f, v in cells.items()}
+    return {field: " ".join(cells[field]) for field in cells}
 
-
-def _clean_ocr_amount(text: str) -> float:
-    """Amount cell -> float. Blank -> 0.0. Anything that isn't a well-formed
-    amount (e.g. the HDFC PDF's Closing Balance column, which is clipped at the
-    page edge) -> NaN so it's never mistaken for a real number."""
-    text = text.replace(" ", "").replace("O", "0").replace("o", "0")
+def read_amount(text):
+    #blank -> 0. anything that is not a proper amount -> nan, e.g. hdfc's closing balance column, which is cut off at the edge of the page.
+    text = text.replace(" ", "").replace("O", "0").replace("o", "0") #ocr mixes up O and 0.
     if not text:
         return 0.0
     if not AMOUNT_TOKEN.match(text):
         return float("nan")
     return parse_amount(text)
 
-
-def parse_pdf(data: bytes) -> pd.DataFrame:
+def parse_pdf(data):
     import pdfplumber
     import pypdfium2
 
     try:
-        plumber_doc = pdfplumber.open(io.BytesIO(data))
-        pdfium_doc = pypdfium2.PdfDocument(data)
-    except Exception as exc:
-        raise StatementParseError(
-            "Couldn't open this PDF. It may be damaged, incomplete, or "
-            "password-protected (remove the password and try again).") from exc
+        plumber_pdf = pdfplumber.open(io.BytesIO(data)) #pdfplumber for the text and the table lines.
+        pdfium_pdf = pypdfium2.PdfDocument(data) #pypdfium2 to turn a page into a picture for ocr.
+    except Exception as e:
+        raise StatementError("Couldn't open this PDF. It may be damaged, incomplete, or password-protected "
+                             "(remove the password and try again).") from e
 
-    txns: list[dict] = []
+    txns = []
     columns = None
-    with plumber_doc:
-        for page_no, page in enumerate(plumber_doc.pages):
-            words = page.extract_words(keep_blank_chars=False, use_text_flow=False)
-            if len(words) < 20:  # no real text layer -> OCR
-                words = _ocr_words(pdfium_doc[page_no], page.width)
-            lines = _group_lines(words)
+    with plumber_pdf:
+        for page_number in range(len(plumber_pdf.pages)):
+            page = plumber_pdf.pages[page_number]
+            words = page.extract_words(keep_blank_chars = False, use_text_flow = False)
+            if len(words) < 20: #no real text on the page, so ocr it.
+                words = ocr_words(pdfium_pdf[page_number])
+            lines = group_lines(words)
 
-            header = _find_header(lines)
-            separators = _vertical_separators(page)
+            header = find_header(lines)
             start = 0
             if header:
                 start = header[0] + 1
-                columns = _column_bounds(header[1], separators, lines[header[0] + 1:])
-            elif columns is None and len(_vertical_separators(page, 3)) == 6:
-                # Header unreadable, but the HDFC grid has 6 column rules
-                edges = [float("-inf")] + _vertical_separators(page, 3) + [float("inf")]
-                columns = [(f, edges[i], edges[i + 1]) for i, f in enumerate(FIELD_ORDER)]
+                columns = column_bounds(header[1], vertical_lines(page), lines[start:])
+            elif columns is None and len(vertical_lines(page, 3)) == 6:
+                edges = [float("-inf")] + vertical_lines(page, 3) + [float("inf")] #header could not be read, but the hdfc table has 6 column lines.
+                columns = [(FIELD_ORDER[i], edges[i], edges[i + 1]) for i in range(len(FIELD_ORDER))]
             if columns is None:
-                continue  # pages before the transaction table starts
+                continue #pages before the table starts.
 
-            bottom = _table_bottom(page)
+            bottom = table_bottom(page)
             current = None
             for line in lines[start:]:
-                line_text = " ".join(w["text"] for w in line)
-                if any(m.lower() in line_text.lower() for m in FOOTER_MARKERS):
+                line_text = " ".join(w["text"] for w in line).lower()
+                if any(marker.lower() in line_text for marker in FOOTER):
                     break
                 if bottom is not None and line[0]["top"] > bottom:
                     break
-                cells = _assign(line, columns)
+                cells = split_line(line, columns)
                 first = cells.get("date", "").split(" ")[0]
-                if DATE_TOKEN.match(first) and parse_date(first):
+                if DATE_TOKEN.match(first) and parse_date(first): #a date on the left means a new transaction.
                     current = {
                         "Date": parse_date(first),
                         "Narration": cells.get("narration", ""),
                         "Ref": cells.get("ref", ""),
-                        "Withdrawal": _clean_ocr_amount(cells.get("withdrawal", "")),
-                        "Deposit": _clean_ocr_amount(cells.get("deposit", "")),
-                        "Balance": _clean_ocr_amount(cells.get("balance", "")) if cells.get("balance") else float("nan"),
+                        "Withdrawal": read_amount(cells.get("withdrawal", "")),
+                        "Deposit": read_amount(cells.get("deposit", "")),
+                        "Balance": read_amount(cells.get("balance", "")) if cells.get("balance") else float("nan"),
                     }
                     txns.append(current)
-                elif current is not None:
-                    # wrapped narration / ref number on the following line(s)
+                elif current is not None: #no date means the narration of the last one carried on to this line.
                     extra = " ".join(filter(None, [cells.get("date", ""), cells.get("narration", "")]))
                     if extra:
-                        current["Narration"] = f"{current['Narration']} {extra}".strip()
+                        current["Narration"] = (current["Narration"] + " " + extra).strip()
                     if cells.get("ref"):
-                        current["Ref"] = f"{current['Ref']}{cells['ref']}"
-    pdfium_doc.close()
+                        current["Ref"] = current["Ref"] + cells["ref"]
+    pdfium_pdf.close()
 
     if columns is None:
-        raise StatementParseError(
-            "Couldn't find the transaction table (Date / Narration / Withdrawal / "
-            "Deposit header) in this PDF.")
-    df = _finalise(txns)
-    return _repair_with_balances(df)
+        raise StatementError("Couldn't find the transaction table (Date / Narration / Withdrawal / Deposit header) in this PDF.")
+    df = make_table(txns)
+    return fix_with_balance(df)
 
-
-def _repair_with_balances(df: pd.DataFrame) -> pd.DataFrame:
-    """Use the running balance to fix rows where an amount landed in the wrong
-    column (withdrawal vs deposit), which can happen with right-aligned numbers.
-    Only swaps when the amount itself agrees with the balance change, so a
-    misread balance never overwrites a correctly read amount."""
-    prev = None
+def fix_with_balance(df):
+    #if an amount landed in the wrong column, the balance change says which one it should be.
+    #only swaps when the amount matches the change, so a badly read balance can't spoil a good amount.
+    previous = None
     for i in df.index:
-        bal = df.at[i, "Balance"]
-        if prev is not None and pd.notna(bal) and pd.notna(prev):
-            delta = round(bal - prev, 2)
-            wd, dep = df.at[i, "Withdrawal"], df.at[i, "Deposit"]
-            amount = wd or dep
-            if abs((dep - wd) - delta) > 0.01 and abs(amount - abs(delta)) <= 0.01:
-                df.at[i, "Withdrawal"], df.at[i, "Deposit"] = (amount, 0.0) if delta < 0 else (0.0, amount)
-        prev = bal
+        balance = df.at[i, "Balance"]
+        if previous is not None and pd.notna(balance) and pd.notna(previous):
+            change = round(balance - previous, 2)
+            withdrawal = df.at[i, "Withdrawal"]
+            deposit = df.at[i, "Deposit"]
+            amount = withdrawal or deposit
+            if abs((deposit - withdrawal) - change) > 0.01 and abs(amount - abs(change)) <= 0.01:
+                if change < 0:
+                    df.at[i, "Withdrawal"] = amount
+                    df.at[i, "Deposit"] = 0.0
+                else:
+                    df.at[i, "Withdrawal"] = 0.0
+                    df.at[i, "Deposit"] = amount
+        previous = balance
     return df
 
-
-# ---------------------------------------------------------------------------
-# Public entry point
-# ---------------------------------------------------------------------------
-
-def parse_statement(data: bytes, filename: str) -> pd.DataFrame:
-    """Parse an uploaded statement file. Raises StatementParseError on failure."""
+def parse_statement(data, filename):
     name = filename.lower()
     if name.endswith(".pdf") or data[:5] == b"%PDF-":
         return parse_pdf(data)
     if name.endswith((".xls", ".xlsx", ".csv", ".txt")):
         return parse_tabular(data, filename)
-    raise StatementParseError("Unsupported file type. Upload a PDF, Excel (.xls/.xlsx) or CSV/TXT statement.")
+    raise StatementError("Unsupported file type. Upload a PDF, Excel (.xls/.xlsx) or CSV/TXT statement.")

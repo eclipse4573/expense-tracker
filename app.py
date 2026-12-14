@@ -90,7 +90,7 @@ if selected == "Add/Delete Expense ➕":
     logout_button()
 
 elif selected == "Import Statement 🏦":
-    import_statement.show(login.st.session_state.username, load_expenses, file_path)
+    import_statement.upload()
     logout_button()
 
 elif selected == "Expense History 📜":
