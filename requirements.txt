@@ -1,2 +1,8 @@
 streamlit
-datetime
+pandas
+scikit-learn
+openpyxl
+xlrd
+pdfplumber
+pypdfium2
+pytesseract
