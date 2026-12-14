@@ -12,7 +12,7 @@ import math
 #it starts from the examples below and then learns from whatever the user picks on the import page.
 
 NOT_EXPENSE = "Not an expense"
-DEFAULT_CATEGORIES = ["Food", "Shopping", "Utilities", "Transport", "Other"] #same as the add expense page.
+DEFAULT_CATEGORIES = ["Food", "Shopping", "Utilities", "Transport", "Other"] #same as personalise.DEFAULT_CATEGORIES.
 TRAINING_DIR = "customisation/training"
 USER_WEIGHT = 5.0 #one of the user's own picks counts as much as 5 built in examples.
 

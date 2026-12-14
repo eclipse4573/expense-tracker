@@ -3,6 +3,7 @@ import pandas as pd
 import os
 import hashlib
 import login
+import personalise
 import categoriser
 import statement_parser
 
@@ -22,19 +23,10 @@ def upload():
     if login.st.session_state.logged_in:
         username = login.st.session_state.username
         expense_file = f"expenses/{username}.csv"
-        category_file = f"customisation/categories/{username}.csv"
         training_file = categoriser.training_file(username)
 
         def load_expenses():
             return pd.read_csv(expense_file)
-
-        def get_categories():
-            categories = list(categoriser.DEFAULT_CATEGORIES)
-            if os.path.exists(category_file): #the ones added on the personalise page.
-                for category in pd.read_csv(category_file)["category"].dropna().astype(str).str.strip():
-                    if category and category not in categories:
-                        categories.append(category)
-            return categories
 
         def history_time():
             if os.path.exists(training_file):
@@ -97,7 +89,7 @@ def upload():
                 st.info("This statement could not be read.")
                 return
 
-        categories = get_categories()
+        categories = personalise.get_categories(username)
         with st.spinner("Categorising transactions…"):
             model = get_model(username, tuple(categories), history_time()) #tuple, because the cache can't use a list as a key.
 

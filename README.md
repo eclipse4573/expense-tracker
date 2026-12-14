@@ -5,9 +5,15 @@ A Streamlit expense tracker with per-user logins, categories and summaries.
 ## Run it
 
 ```bash
+git clone https://github.com/eclipse4573/expense-tracker.git
+cd expense-tracker
 pip install -r requirements.txt
 streamlit run app.py
 ```
+
+Log in with the demo account (username `test`, password `123`), or make your own on the **Sign Up** tab.
+Passwords are stored as SHA-256 hashes. Each user's expenses, categories and import history are kept in
+their own CSV files, which are created when the app runs and are not committed.
 
 PDF statements that have no selectable text (HDFC often draws the text as shapes)
 are read with OCR, which needs the Tesseract program:
@@ -58,3 +64,7 @@ Upload a bank statement and the app turns it into expenses for you.
 pip install pytest reportlab
 python -m pytest tests
 ```
+
+`tests/test_app.py` clicks through the whole app in an empty folder: sign up, log in, add a category,
+add an expense, and open every page. `tests/test_statement_import.py` covers statement parsing and the
+categoriser.
