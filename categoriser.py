@@ -1,42 +1,23 @@
-"""Machine-learning categoriser for bank-statement transactions.
-
-How it works
-------------
-1. Each narration (e.g. "UPI-BLINKIT-****PAYU@HDFCBANK-HDFC0MERUPI-1323...-UPIINTENT")
-   is cleaned into a short text: merchant name + payment channel + an amount bucket.
-   Reference numbers, masked VPAs and IFSC codes are removed because they are
-   different on every transaction and only add noise.
-2. The text is turned into features with TF-IDF over words *and* character
-   n-grams. Character n-grams make the model tolerant of OCR mistakes and of
-   HDFC cutting names short ("BHARTI AIRTEL LIMITE").
-3. A logistic-regression classifier predicts the category and gives a
-   confidence score.
-
-The model starts from a built-in set of example transactions (common Indian
-merchants) and then learns from you: every time you import a statement, the
-categories you confirmed or corrected are saved and given extra weight, so the
-next statement gets categorised the way *you* categorise. A merchant you have
-categorised before is matched directly from your history.
-"""
-
-from __future__ import annotations
-
-import math
+import pandas as pd
 import os
 import re
+import math
 
-import pandas as pd
+#the machine learning bit. it guesses a category for every transaction in a statement.
+#1. the narration gets cleaned down to the merchant, how it was paid, the upi handle and roughly how much.
+#   ref numbers and the ***** bits change every time so they only confuse it.
+#2. tf-idf turns that into numbers, on whole words and on 3-5 letter pieces. the pieces help when ocr misreads
+#   a letter or hdfc cuts a name short ("BHARTI AIRTEL LIMITE").
+#3. logistic regression picks the category and says how sure it is.
+#it starts from the examples below and then learns from whatever the user picks on the import page.
 
 NOT_EXPENSE = "Not an expense"
-DEFAULT_CATEGORIES = ["Food", "Shopping", "Utilities", "Transport", "Other"]
+DEFAULT_CATEGORIES = ["Food", "Shopping", "Utilities", "Transport", "Other"] #same as the add expense page.
 TRAINING_DIR = "customisation/training"
-USER_WEIGHT = 5.0  # a confirmed label from the user counts 5x a built-in example
+USER_WEIGHT = 5.0 #one of the user's own picks counts as much as 5 built in examples.
 
-# ---------------------------------------------------------------------------
-# Narration cleaning
-# ---------------------------------------------------------------------------
-
-_CHANNELS = [
+#how the money was paid, from the start of the narration.
+CHANNELS = [
     ("UPI", r"^(REV-)?UPI"),
     ("NEFT", r"^NEFT"),
     ("RTGS", r"^RTGS"),
@@ -48,114 +29,102 @@ _CHANNELS = [
     ("CHEQUE", r"^(CHQ|CLG)"),
 ]
 
-
-def _tidy(narration: str) -> str:
+def tidy(narration):
     text = str(narration or "").upper()
-    text = re.sub(r"^[\[\]|!(]+", "", text)            # OCR junk before the first word
-    text = re.sub(r"[*#%]+[\s*#%A-Z0-9]*?(?=@)", "*", text)  # masked VPA / account no.
+    text = re.sub(r"^[\[\]|!(]+", "", text) #ocr junk before the first word.
+    text = re.sub(r"[*#%]+[\s*#%A-Z0-9]*?(?=@)", "*", text) #the masked part of the upi id, ocr turns the *s into all sorts.
     text = re.sub(r"\s+", " ", text).strip()
     return text
 
-
-def channel(narration: str) -> str:
-    text = _tidy(narration)
-    for name, pattern in _CHANNELS:
+def channel(narration):
+    text = tidy(narration)
+    for (name, pattern) in CHANNELS:
         if re.search(pattern, text):
             return name
     return "OTHER"
 
-
-def extract_merchant(narration: str) -> str:
-    """Best-effort counterparty name from an HDFC narration."""
-    text = _tidy(narration)
-    if not text:
-        return ""
-
-    m = re.match(r"^(?:REV-)?UPI\W*L?(?:AUTOPAY-)?(.+)", text)
-    if m:
-        name = re.split(r"-|@|\*", m.group(1).strip())[0]
-        return _title(name)
-
-    m = re.match(r"^(?:NEFT|RTGS)\s*(?:CR|DR)?-?[A-Z]{4}[0O][A-Z0-9]{6}-(.+?)(?:-|$)", text)
-    if m:
-        return _title(m.group(1))
-
-    m = re.match(r"^IMPS-\d+-(.+?)(?:-|$)", text)
-    if m:
-        return _title(m.group(1))
-
-    m = re.match(r"^ACH\s*[DC]?-\s*(.+?)(?:-|$)", text)
-    if m:
-        return _title(m.group(1))
-
-    m = re.match(r"^(?:POS|ME DC SI|CRV POS)\s+[0-9X*]+\s+(.+)", text)
-    if m:
-        return _title(re.sub(r"\b(POS DEBIT|POS)\b.*$", "", m.group(1)))
-
-    if re.match(r"^(ATW|NWD|EAW|ATM)", text):
-        return "ATM Withdrawal"
-
-    m = re.search(r"/(?:RAZP|PAYU|BILLDESK)\s*([A-Z0-9]+)", text)
-    if m:
-        return _title(m.group(1))
-
-    return _title(re.split(r"\s*-\s*|/", text)[0])
-
-
-def _title(name: str) -> str:
+def title(name):
     name = re.sub(r"[^A-Z0-9&.' ]", " ", name.upper())
     name = re.sub(r"\s+", " ", name).strip()
     return name.title()[:40]
 
+def extract_merchant(narration):
+    #who the money went to, pulled out of the narration. used for the notes column too.
+    text = tidy(narration)
+    if not text:
+        return ""
 
-def _amount_bucket(amount: float) -> str:
+    found = re.match(r"^(?:REV-)?UPI\W*L?(?:AUTOPAY-)?(.+)", text) #UPI-BLINKIT-****PAYU@HDFCBANK-...
+    if found:
+        name = re.split(r"-|@|\*", found.group(1).strip())[0]
+        return title(name)
+
+    found = re.match(r"^(?:NEFT|RTGS)\s*(?:CR|DR)?-?[A-Z]{4}[0O][A-Z0-9]{6}-(.+?)(?:-|$)", text) #RTGS CR-CITI0100000-NAME-... ([0O] because ocr reads the 0 as O.)
+    if found:
+        return title(found.group(1))
+
+    found = re.match(r"^IMPS-\d+-(.+?)(?:-|$)", text)
+    if found:
+        return title(found.group(1))
+
+    found = re.match(r"^ACH\s*[DC]?-\s*(.+?)(?:-|$)", text) #ACH D- NAME-...
+    if found:
+        return title(found.group(1))
+
+    found = re.match(r"^(?:POS|ME DC SI|CRV POS)\s+[0-9X*]+\s+(.+)", text) #POS 4598XXXXXXXX1234 SHOP NAME
+    if found:
+        return title(re.sub(r"\b(POS DEBIT|POS)\b.*$", "", found.group(1)))
+
+    if re.match(r"^(ATW|NWD|EAW|ATM)", text):
+        return "ATM Withdrawal"
+
+    found = re.search(r"/(?:RAZP|PAYU|BILLDESK)\s*([A-Z0-9]+)", text) #XXXXX/RAZPZERODHABROKINGLI
+    if found:
+        return title(found.group(1))
+
+    return title(re.split(r"\s*-\s*|/", text)[0])
+
+def amount_size(amount):
     if amount is None or pd.isna(amount) or amount <= 0:
         return "amt0"
-    return f"amt{min(int(math.log10(amount)), 7)}"
+    return f"amt{min(int(math.log10(amount)), 7)}" #amt2 is 100-999, amt5 is 1 lakh+ etc.
 
+def upi_handle(narration):
+    #the bit after @ in the upi id. people pay from their own app (ybl, ibl, okaxis...), shops collect through payu, razorpay etc.
+    found = re.search(r"@\s*([A-Z]+)", tidy(narration))
+    if found:
+        return found.group(1).lower()
+    return "none"
 
-def vpa_handle(narration: str) -> str:
-    """UPI handle after the '@' (ybl, ibl, okaxis, hdfcbank...). Personal UPI IDs
-    and merchant collection IDs tend to use different handles."""
-    m = re.search(r"@\s*([A-Z]+)", _tidy(narration))
-    return m.group(1).lower() if m else "none"
-
-
-def features_text(narration: str, amount: float) -> str:
-    """The text the model actually sees."""
-    text = _tidy(narration)
-    # drop long digit runs (ref nos, phone nos), IFSC codes and VPA handles
-    words = re.sub(r"[A-Z]{4}[0O][A-Z0-9]{6}", " ", text)
-    words = re.sub(r"\S*@\S*", " ", words)
-    words = re.sub(r"\d{4,}", " ", words)
+def features_text(narration, amount):
+    #what the model actually reads.
+    text = tidy(narration)
+    words = re.sub(r"[A-Z]{4}[0O][A-Z0-9]{6}", " ", text) #ifsc codes.
+    words = re.sub(r"\S*@\S*", " ", words) #upi ids.
+    words = re.sub(r"\d{4,}", " ", words) #ref numbers, phone numbers.
     words = re.sub(r"[^A-Z ]", " ", words)
-    words = re.sub(r"\b(UPI|UPIINTENT|HDFCBANK|HDFC|MERUPI|PAYTM|SENT|USING|PAY|VIA|TO)\b", " ", words)
+    words = re.sub(r"\b(UPI|UPIINTENT|HDFCBANK|HDFC|MERUPI|PAYTM|SENT|USING|PAY|VIA|TO)\b", " ", words) #in almost every narration, so they say nothing.
     words = re.sub(r"\s+", " ", words).strip().lower()
     return (f"{words} {extract_merchant(narration).lower()} chan_{channel(narration).lower()} "
-            f"vpa_{vpa_handle(narration)} {_amount_bucket(amount)}")
+            f"vpa_{upi_handle(narration)} {amount_size(amount)}")
 
-
-# ---------------------------------------------------------------------------
-# Built-in starter examples (so the model works before you've taught it anything)
-# ---------------------------------------------------------------------------
-
-# Merchants usually collect through payment-gateway handles; people use
-# their own app's handle (ybl = PhonePe, ibl/axl, okaxis/oksbi = Google Pay...).
-_MERCHANT_TEMPLATES = [
+#built in examples, so it works before the user has taught it anything.
+#shops usually collect through a payment gateway, people use their own app's handle (ybl - phonepe, okaxis/oksbi - google pay).
+SHOP_TEMPLATES = [
     ("UPI-{m}-********PAYU@HDFCBANK-HDFC0MERUPI-132230597255-UPIINTENT", [150, 600, 2400]),
     ("UPI-{m}-*******RZP@HDFCBANK-HDFC0MERUPI-132542449184-PAY VIA RAZORPAY", [300, 1200]),
     ("UPI-{m}-**********6783@PTYBL-YESB0PTMUPI-132428679648-UPI", [450]),
     ("POS 4598XXXXXXXX1234 {m}", [800, 3500]),
     ("ACH D- {m}-481847153", [5000]),
 ]
-_PERSON_TEMPLATES = [
+PERSON_TEMPLATES = [
     ("UPI-{m}-******7702@YBL-SBIN0001234-132404422556-UPI", [50, 200, 1500]),
     ("UPI-{m}-*****7473@IBL-PUNB0197410-132368255415-UPI", [100, 500]),
     ("UPI-{m}-*****9921@OKAXIS-UTIB0000123-132368255415-UPI", [80, 2000]),
     ("UPI-{m}-*****9921@OKSBI-SBIN0006430-132368255415-UPI", [300]),
 ]
-_PEOPLE = {"RAJU", "RAMESH KUMAR", "PRIYA SHARMA", "ANIL SO MOHAN", "SURESH", "LAKSHMI DEVI",
-           "MOHAMMED IRFAN", "VIKRAM SINGH", "POOJA", "KAVITA SO RAM", "SANJAY YADAV"}
+PEOPLE = ["RAJU", "RAMESH KUMAR", "PRIYA SHARMA", "ANIL SO MOHAN", "SURESH", "LAKSHMI DEVI",
+          "MOHAMMED IRFAN", "VIKRAM SINGH", "POOJA", "KAVITA SO RAM", "SANJAY YADAV"] #made up names, so person to person payments have examples.
 
 SEED_MERCHANTS = {
     "Food": ["SWIGGY", "ZOMATO", "BLINKIT", "ZEPTO", "BIGBASKET", "MILKBASKET", "DOMINOS",
@@ -180,113 +149,94 @@ SEED_MERCHANTS = {
                   "NSE CLEARING", "INDIAN CLEARING CORP", "MUTUAL FUND", "CAMS", "KFINTECH",
                   "PPF", "SELF TRANSFER", "CREDIT CARD PAYMENT", "CC PAYMENT", "FIXED DEPOSIT",
                   "SWEEP"],
-    "Other": sorted(_PEOPLE) + ["ATM", "CASH", "DONATION", "TEMPLE", "CHARITY",
-                                "LIC OF INDIA", "INSURANCE PREMIUM", "BAJAJ FINANCE", "HOME LOAN EMI"],
+    "Other": sorted(PEOPLE) + ["ATM", "CASH", "DONATION", "TEMPLE", "CHARITY",
+                               "LIC OF INDIA", "INSURANCE PREMIUM", "BAJAJ FINANCE", "HOME LOAN EMI"],
 }
 
-
-
-def seed_examples() -> pd.DataFrame:
+def seed_examples():
     rows = []
-    for category, merchants in SEED_MERCHANTS.items():
-        for merchant in merchants:
-            templates = _PERSON_TEMPLATES if merchant in _PEOPLE else _MERCHANT_TEMPLATES
-            for template, amounts in templates:
+    for category in SEED_MERCHANTS:
+        for merchant in SEED_MERCHANTS[category]:
+            if merchant in PEOPLE:
+                templates = PERSON_TEMPLATES
+            else:
+                templates = SHOP_TEMPLATES
+            for (template, amounts) in templates:
                 for amount in amounts:
-                    rows.append({"narration": template.format(m=merchant), "amount": amount,
-                                 "category": category})
-    # big round transfers to brokers / own accounts are almost never spending
-    for ref in ("TVZGBT2VE1BAUM/RAZPZERODHABROKINGLI", "TVZMPXPQNAKGCR/RAZPBSEINDIACOM",
-                "NEFT DR-ICIC0000001-OWN ACCOUNT-NETBANK", "IB FUNDS TRANSFER DR-SELF"):
-        for amount in (100000, 600000, 1000000):
-            rows.append({"narration": ref, "amount": amount, "category": NOT_EXPENSE})
+                    rows.append({"narration": template.format(m = merchant), "amount": amount, "category": category})
+    #big transfers to brokers or your own account are not spending.
+    for narration in ["TVZGBT2VE1BAUM/RAZPZERODHABROKINGLI", "TVZMPXPQNAKGCR/RAZPBSEINDIACOM",
+                      "NEFT DR-ICIC0000001-OWN ACCOUNT-NETBANK", "IB FUNDS TRANSFER DR-SELF"]:
+        for amount in [100000, 600000, 1000000]:
+            rows.append({"narration": narration, "amount": amount, "category": NOT_EXPENSE})
     return pd.DataFrame(rows)
 
+#what the user picked last time, one file per user like expenses/ and customisation/categories/.
 
-# ---------------------------------------------------------------------------
-# Per-user training data
-# ---------------------------------------------------------------------------
+def training_file(username):
+    return f"{TRAINING_DIR}/{username}.csv"
 
-def _training_file(username: str) -> str:
-    return os.path.join(TRAINING_DIR, f"{username}.csv")
+def load_user_examples(username):
+    if os.path.exists(training_file(username)):
+        return pd.read_csv(training_file(username), dtype = {"narration": str, "category": str})
+    return pd.DataFrame(columns = ["narration", "amount", "category", "merchant"])
 
-
-def load_user_examples(username: str) -> pd.DataFrame:
-    path = _training_file(username)
-    if os.path.exists(path):
-        return pd.read_csv(path, dtype={"narration": str, "category": str})
-    return pd.DataFrame(columns=["narration", "amount", "category", "merchant"])
-
-
-def save_user_examples(username: str, examples: pd.DataFrame) -> None:
-    """Append confirmed (narration, amount, category) rows to the user's history."""
-    os.makedirs(TRAINING_DIR, exist_ok=True)
+def save_user_examples(username, examples):
+    os.makedirs(TRAINING_DIR, exist_ok = True) #exist_ok, so it doesn't crash after the first import.
     examples = examples[["narration", "amount", "category"]].copy()
     examples["merchant"] = examples["narration"].map(extract_merchant)
-    combined = pd.concat([load_user_examples(username), examples], ignore_index=True)
-    # keep the latest label for an identical narration
-    combined = combined.drop_duplicates(subset=["narration"], keep="last")
-    combined.to_csv(_training_file(username), index=False)
+    df = pd.concat([load_user_examples(username), examples], ignore_index = True)
+    df = df.drop_duplicates(subset = ["narration"], keep = "last") #same narration twice, keep the newest pick.
+    df.to_csv(training_file(username), index = False)
 
+def train(categories, user_examples = None):
+    from sklearn.feature_extraction.text import TfidfVectorizer
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.pipeline import FeatureUnion, Pipeline
 
-# ---------------------------------------------------------------------------
-# The model
-# ---------------------------------------------------------------------------
+    categories = list(categories) + [NOT_EXPENSE]
+    seeds = seed_examples()
+    seeds = seeds[seeds["category"].isin(categories)].copy()
+    seeds["weight"] = 1.0
+    data = [seeds]
+    memory = {} #merchant -> the category the user last gave it.
+    if user_examples is not None and not user_examples.empty:
+        user = user_examples[user_examples["category"].isin(categories)].copy() #a category deleted on the personalise page is dropped.
+        user["weight"] = USER_WEIGHT
+        data.append(user)
+        for i in user.index:
+            merchant = extract_merchant(user.at[i, "narration"])
+            if merchant:
+                memory[merchant] = user.at[i, "category"]
+    data = pd.concat(data, ignore_index = True)
 
-class TransactionCategoriser:
-    def __init__(self, categories: list[str]):
-        self.categories = list(dict.fromkeys(list(categories) + [NOT_EXPENSE]))
-        self.pipeline = None
-        self.merchant_memory: dict[str, str] = {}
+    x = [features_text(data.at[i, "narration"], data.at[i, "amount"]) for i in data.index]
+    pipeline = Pipeline([
+        ("features", FeatureUnion([
+            ("words", TfidfVectorizer(ngram_range = (1, 2), sublinear_tf = True)),
+            ("chars", TfidfVectorizer(analyzer = "char_wb", ngram_range = (3, 5), sublinear_tf = True)), #the 3-5 letter pieces.
+        ])),
+        ("clf", LogisticRegression(max_iter = 2000, class_weight = "balanced")), #balanced, so the categories with fewer examples still get picked.
+    ])
+    pipeline.fit(x, data["category"], clf__sample_weight = data["weight"].to_numpy())
+    return (pipeline, memory)
 
-    def fit(self, user_examples: pd.DataFrame | None = None) -> "TransactionCategoriser":
-        from sklearn.feature_extraction.text import TfidfVectorizer
-        from sklearn.linear_model import LogisticRegression
-        from sklearn.pipeline import FeatureUnion, Pipeline
+def train_for_user(username, categories):
+    return train(categories, load_user_examples(username))
 
-        seeds = seed_examples()
-        seeds = seeds[seeds["category"].isin(self.categories)].copy()
-        seeds["weight"] = 1.0
-        frames = [seeds]
-        if user_examples is not None and not user_examples.empty:
-            user = user_examples[user_examples["category"].isin(self.categories)].copy()
-            user["weight"] = USER_WEIGHT
-            frames.append(user)
-            # exact merchant -> category memory (latest label wins)
-            for narration, category in zip(user["narration"], user["category"]):
-                merchant = extract_merchant(narration)
-                if merchant:
-                    self.merchant_memory[merchant] = category
-        data = pd.concat(frames, ignore_index=True)
-
-        X = [features_text(n, a) for n, a in zip(data["narration"], data["amount"])]
-        self.pipeline = Pipeline([
-            ("features", FeatureUnion([
-                ("words", TfidfVectorizer(ngram_range=(1, 2), sublinear_tf=True)),
-                ("chars", TfidfVectorizer(analyzer="char_wb", ngram_range=(3, 5),
-                                          sublinear_tf=True, min_df=1)),
-            ])),
-            ("clf", LogisticRegression(max_iter=2000, class_weight="balanced")),
-        ])
-        self.pipeline.fit(X, data["category"], clf__sample_weight=data["weight"].to_numpy())
-        return self
-
-    def predict(self, narrations, amounts) -> pd.DataFrame:
-        """Returns a DataFrame with Category, Confidence (0-1) and Source."""
-        narrations, amounts = list(narrations), list(amounts)
-        X = [features_text(n, a) for n, a in zip(narrations, amounts)]
-        probs = self.pipeline.predict_proba(X)
-        classes = self.pipeline.classes_
-        out = []
-        for narration, row in zip(narrations, probs):
-            merchant = extract_merchant(narration)
-            if merchant in self.merchant_memory:
-                out.append((self.merchant_memory[merchant], 1.0, "your history"))
-            else:
-                best = row.argmax()
-                out.append((classes[best], float(row[best]), "model"))
-        return pd.DataFrame(out, columns=["Category", "Confidence", "Source"])
-
-
-def train_for_user(username: str, categories: list[str]) -> TransactionCategoriser:
-    return TransactionCategoriser(categories).fit(load_user_examples(username))
+def predict(model, narrations, amounts):
+    #gives back category, confidence (0-1) and where the guess came from.
+    (pipeline, memory) = model
+    narrations = list(narrations)
+    amounts = list(amounts)
+    x = [features_text(narrations[i], amounts[i]) for i in range(len(narrations))]
+    probabilities = pipeline.predict_proba(x)
+    results = []
+    for i in range(len(narrations)):
+        merchant = extract_merchant(narrations[i])
+        if merchant in memory: #the user has categorised this merchant before, so just use that.
+            results.append((memory[merchant], 1.0, "your history"))
+        else:
+            best = probabilities[i].argmax()
+            results.append((pipeline.classes_[best], float(probabilities[i][best]), "model"))
+    return pd.DataFrame(results, columns = ["Category", "Confidence", "Source"])
