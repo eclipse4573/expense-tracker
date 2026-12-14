@@ -24,9 +24,11 @@ if login.st.session_state.logged_in:
 
 file_path = f"expenses/{login.st.session_state.username}.csv"
 
-if not os.path.exists(file_path):
-    df = pd.DataFrame(columns = ["Date", "Category", "Amount", "Notes", "Payment Method"])
-    df.to_csv(file_path, index = False)
+if login.st.session_state.logged_in: #only once someone has logged in, otherwise it made an expenses/None.csv.
+    os.makedirs("expenses", exist_ok = True)
+    if not os.path.exists(file_path) or os.path.getsize(file_path) <= 1: #an empty file can't be read, so start it again.
+        df = pd.DataFrame(columns = ["Date", "Category", "Amount", "Notes", "Payment Method"])
+        df.to_csv(file_path, index = False)
 
 def load_expenses():
     return pd.read_csv(file_path)
@@ -56,7 +58,7 @@ if selected == "Add/Delete Expense ➕":
         with column1:
             expense_date = st.date_input("Date", date.today(), format = "DD/MM/YYYY")
         with column2:
-            category = st.selectbox("Category", ["Food", "Shopping", "Utilities", "Transport", "Other"]) #update so user can add their own categories.
+            category = st.selectbox("Category", personalise.get_categories(login.st.session_state.username)) #includes the ones added on the personalise page.
         with column3:
             amount = st.number_input("Amount", min_value = 0.0, format = "%.2f", step = 0.5) #only 2 decimal places will show.
         column4, column5 = st.columns(2)
@@ -119,7 +121,7 @@ elif selected == "Summary 📊":
         total_spent = df["Amount"].sum()
         st.metric("Total Spent", f"₹{total_spent:,.2f}")
         st.bar_chart(df.groupby("Category")["Amount"].sum())
-        df["Date"] = pd.to_datetime(df["Date"])
+        df["Date"] = pd.to_datetime(df["Date"], format = "%d-%m-%Y", errors = "coerce") #format, otherwise 13-11-2026 is read as month 13 and the page crashes.
         daily_totals = df.groupby("Date")["Amount"].sum()
         st.line_chart(daily_totals)
     else:
@@ -129,5 +131,6 @@ elif selected == "Summary 📊":
 
 elif selected == "Personalise 🎯":
     personalise.customise()
+    logout_button()
 
 #new vendor + nickname.

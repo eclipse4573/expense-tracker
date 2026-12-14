@@ -1,2 +1,6 @@
 __pycache__/
 .pytest_cache/
+#everyone's own data, made when the app runs.
+expenses/*.csv
+customisation/categories/*.csv
+customisation/training/
